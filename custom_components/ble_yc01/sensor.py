@@ -1,55 +1,57 @@
-"""Support for YC01 ble sensors."""
+"""Sensors for YC01 / C600 BLE testers."""
+
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 
-from .BLE_YC01 import YC01Device
-
-from homeassistant import config_entries
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
-    SensorEntity,
     SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.const import (
-    CONCENTRATION_PARTS_PER_MILLION,
     PERCENTAGE,
-    UnitOfTemperature,
-    UnitOfElectricPotential,
     UnitOfConductivity,
+    UnitOfElectricPotential,
+    UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-)
-from homeassistant.util.unit_system import METRIC_SYSTEM
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from . import YC01ConfigEntry
+from .const import MODEL_C600, MODEL_YC01, SUPPORTED_NAME_PREFIXES
+from .coordinator import LAST_MEASUREMENT, YC01Coordinator
+
+try:
+    from homeassistant.const import UnitOfRatio
+
+    PARTS_PER_MILLION = UnitOfRatio.PARTS_PER_MILLION
+except ImportError:  # Home Assistant before UnitOfRatio
+    from homeassistant.const import CONCENTRATION_PARTS_PER_MILLION as PARTS_PER_MILLION
 
 _LOGGER = logging.getLogger(__name__)
 
-SENSORS_MAPPING_TEMPLATE: dict[str, SensorEntityDescription] = {
-    "EC": SensorEntityDescription(
+SENSOR_DESCRIPTIONS: tuple[SensorEntityDescription, ...] = (
+    SensorEntityDescription(
         key="EC",
         name="Electrical Conductivity",
         native_unit_of_measurement=UnitOfConductivity.MICROSIEMENS_PER_CM,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:flash-triangle-outline",
     ),
-    "salt": SensorEntityDescription(
+    SensorEntityDescription(
         key="salt",
         name="Salt",
-        native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+        native_unit_of_measurement=PARTS_PER_MILLION,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:shaker-outline",
     ),
-    "ORP": SensorEntityDescription(
+    SensorEntityDescription(
         key="ORP",
         name="Oxidation-Reduction Potential",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
@@ -57,35 +59,35 @@ SENSORS_MAPPING_TEMPLATE: dict[str, SensorEntityDescription] = {
         device_class=SensorDeviceClass.VOLTAGE,
         icon="mdi:alpha-v-circle",
     ),
-    "TDS": SensorEntityDescription(
+    SensorEntityDescription(
         key="TDS",
         name="Total Dissolved Solids",
-        native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+        native_unit_of_measurement=PARTS_PER_MILLION,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:dots-grid",
     ),
-    "pH": SensorEntityDescription(
+    SensorEntityDescription(
         key="pH",
         name="pH",
         device_class=SensorDeviceClass.PH,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:ph",
     ),
-    "battery": SensorEntityDescription(
+    SensorEntityDescription(
         key="battery",
         name="Battery",
         state_class=SensorStateClass.MEASUREMENT,
         device_class=SensorDeviceClass.BATTERY,
         native_unit_of_measurement=PERCENTAGE,
     ),
-    "cloro": SensorEntityDescription(
+    SensorEntityDescription(
         key="cloro",
         name="Free Chlorine",
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+        native_unit_of_measurement=PARTS_PER_MILLION,
         icon="mdi:chemical-weapon",
     ),
-    "temperature": SensorEntityDescription(
+    SensorEntityDescription(
         key="temperature",
         name="Temperature",
         state_class=SensorStateClass.MEASUREMENT,
@@ -93,75 +95,98 @@ SENSORS_MAPPING_TEMPLATE: dict[str, SensorEntityDescription] = {
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         icon="mdi:pool-thermometer",
     ),
+    SensorEntityDescription(
+        key=LAST_MEASUREMENT,
+        name="Last measurement",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:clock-check-outline",
+    ),
+)
+
+# Sensors that make no sense for a given model (C600 is used for nutrient
+# solutions, not pools, so free chlorine is meaningless there).
+EXCLUDED_KEYS: dict[str, frozenset[str]] = {
+    MODEL_C600: frozenset({"cloro"}),
 }
+
+
+def _model(coordinator: YC01Coordinator) -> str:
+    """Model from the advertised local name, e.g. ``BLE-C600``."""
+    name = coordinator.local_name
+    if name:
+        for prefix in SUPPORTED_NAME_PREFIXES:
+            if name.startswith(prefix):
+                return prefix
+        return name
+    # Entries made before the name was stored could only be YC01.
+    return MODEL_YC01
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: config_entries.ConfigEntry,
+    entry: YC01ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the YC01 BLE sensors."""
-    is_metric = hass.config.units is METRIC_SYSTEM
-
-    coordinator: DataUpdateCoordinator[YC01Device] = hass.data[DOMAIN][entry.entry_id]
-    sensors_mapping = SENSORS_MAPPING_TEMPLATE.copy()
-    entities = []
-    _LOGGER.debug("got sensors: %s", coordinator.data.sensors)
-    for sensor_type, sensor_value in coordinator.data.sensors.items():
-        if sensor_type not in sensors_mapping:
-            _LOGGER.debug(
-                "Unknown sensor type detected: %s, %s",
-                sensor_type,
-                sensor_value,
-            )
-            continue
-        entities.append(
-            YC01Sensor(coordinator, coordinator.data, sensors_mapping[sensor_type])
-        )
-
-    async_add_entities(entities)
+    """Set up the sensors; they do not wait for the device to be on."""
+    coordinator = entry.runtime_data
+    model = _model(coordinator)
+    excluded = EXCLUDED_KEYS.get(model, frozenset())
+    async_add_entities(
+        YC01Sensor(coordinator, description, model)
+        for description in SENSOR_DESCRIPTIONS
+        if description.key not in excluded
+    )
 
 
-class YC01Sensor(CoordinatorEntity[DataUpdateCoordinator[YC01Device]], SensorEntity):
-    """YC01 BLE sensors for the device."""
+class YC01Sensor(CoordinatorEntity[YC01Coordinator], RestoreSensor):
+    """A tester reading that keeps its last valid value."""
 
-    #_attr_state_class = SensorStateClass.MEASUREMENT
     _attr_has_entity_name = True
 
     def __init__(
         self,
-        coordinator: DataUpdateCoordinator,
-        YC01_device: YC01Device,
-        entity_description: SensorEntityDescription,
+        coordinator: YC01Coordinator,
+        description: SensorEntityDescription,
+        model: str,
     ) -> None:
-        """Populate the YC01 entity with relevant data."""
+        """Initialise the sensor."""
         super().__init__(coordinator)
-        self.entity_description = entity_description
-
-        name = f"{YC01_device.name} {YC01_device.identifier}"
-
-        self._attr_unique_id = f"{name}_{entity_description.key}"
-
-        self._id = YC01_device.address
+        self.entity_description = description
+        address = coordinator.address
+        # Same unique_id as earlier versions ("<address> <identifier>_<key>",
+        # where identifier was always empty), so existing entities and their
+        # history carry over.
+        self._attr_unique_id = f"{address} _{description.key}"
         self._attr_device_info = DeviceInfo(
-            connections={
-                (
-                    CONNECTION_BLUETOOTH,
-                    YC01_device.address,
-                )
-            },
-            name=name,
-            manufacturer="YC01",
-            model="YC01",
-            hw_version=YC01_device.hw_version,
-            sw_version=YC01_device.sw_version,
+            connections={(CONNECTION_BLUETOOTH, address)},
+            name=coordinator.config_entry.title,
+            manufacturer="Yieryi",
+            model=model,
         )
 
     @property
-    def native_value(self) -> StateType:
-        """Return the value reported by the sensor."""
-        try:
-            return self.coordinator.data.sensors[self.entity_description.key]
-        except KeyError:
-            return None
+    def available(self) -> bool:
+        """Always available: a switched-off tester still has a last reading."""
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last value, then follow the coordinator."""
+        await super().async_added_to_hass()
+        if self.coordinator.data is not None:
+            self._async_take_value()
+        elif (last := await self.async_get_last_sensor_data()) is not None:
+            self._attr_native_value = last.native_value
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._async_take_value()
+        super()._handle_coordinator_update()
+
+    @callback
+    def _async_take_value(self) -> None:
+        value: StateType | datetime = (self.coordinator.data or {}).get(
+            self.entity_description.key
+        )
+        # Keep the previous value rather than replacing it with nothing.
+        if value is not None:
+            self._attr_native_value = value

@@ -1,16 +1,19 @@
 {
   "domain": "ble_yc01",
-  "name": "ble_yc01",
+  "name": "Yieryi BLE-YC01 / BLE-C600",
   "bluetooth": [
     {
       "local_name": "BLE-YC01*"
+    },
+    {
+      "local_name": "BLE-C600*"
     }
   ],
-  "codeowners": ["@jdeath"],	
+  "codeowners": ["@jdeath", "@fenixter"],
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],
-  "documentation": "https://www.github.com/jdeath/BLE-YC01",
+  "documentation": "https://github.com/fenixter/BLE-YC01",
   "iot_class": "local_polling",
-  "issue_tracker": "https://github.com/jdeath/BLE-YC01/issues",
-  "version": "1.0"
+  "issue_tracker": "https://github.com/fenixter/BLE-YC01/issues",
+  "version": "2.0.0"
 }
